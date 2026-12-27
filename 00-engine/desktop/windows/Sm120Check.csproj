@@ -11,8 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="embed.cubin" LogicalName="embed.cubin" />
-    <EmbeddedResource Include="control.cubin" LogicalName="control.cubin" />
-    <EmbeddedResource Include="state.cubin" LogicalName="state.cubin" />
-    <EmbeddedResource Include="weights.cubin" LogicalName="weights.cubin" />
+    <EmbeddedResource Include="reference.cubin" LogicalName="reference.cubin" />
+    <EmbeddedResource Include="bridge.cubin" LogicalName="bridge.cubin" />
   </ItemGroup>
 </Project>

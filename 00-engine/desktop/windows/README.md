@@ -10,31 +10,42 @@ launch llm.asm SASS. It is separate from the project's zero-CUDA Linux engine.
 Use a current NVIDIA Windows driver on an SM 12.0 GPU. Double-click Sm120Check.exe. The check starts automatically.
 Select **Copy result** to copy the result to your clipboard.
 
-Version 4 runs the GPU code in a separate process. The window reports the
-last step and exit code if the worker dies, and stops waiting after 60 seconds.
-It replaces the local report at `%LOCALAPPDATA%\Sm120Check\Result.txt` on
-each run. If the window disappears, double-click **Open saved result.cmd**
-to view the latest report without repeating the GPU test. The report stays
-on this computer unless you choose to share it.
+Version 5 runs the entire comparison automatically. Each worker has its own
+process and GPU context. The report is saved under
+`%LOCALAPPDATA%\Sm120Check\Result.txt`. Open saved result.cmd displays it
+without running the check again. No administrator access, network connection,
+model or toolkit is required. The Windows binary is unsigned.
 
-No administrator access, network, model, Python,
-CUDA toolkit or Linux host is required. The executable is unsigned and has
-only been cross-compiled and statically checked. Windows driver acceptance
-and hardware correctness are unverified.
+## Reading the result
 
-The first test runs an unmodified ptxas control that writes 1.0 to all 512
-outputs. Three llm.asm checks follow, each with fresh buffers. First the GPU
-copies the token ID to each output. Next it reads packed weights and scales
-and returns the sign-extended weights. The last check runs the full embedding
-operation. The report stops at the first failure. An error on module unload
-cannot replace a prior synchronization error.
+1. NVIDIA reference runs the same Q8_0 embedding calculation as the engine.
+   The old constant-output control never read the token or weights.
+2. Embedding check passed means the native llm.asm path matched the CPU.
+   Its Windows entry loads the three pointers and the dimension/stride pair
+   using aligned LDC.64 instructions. The original NASM kernel supplies the
+   indexing, data reads, conversion, scaling and output store. Memory operations
+   use the CUDA descriptor in UR4.
+3. If the native path fails, compatibility mode runs in a fresh process.
+   NVIDIA-compiled instructions handle address calculation and memory access.
+   The three conversion and scaling instructions come from llm.asm, adjusted
+   for the compiler's register assignments and scoreboard waits. A compatibility
+   pass does not establish native addressing correctness or inference speed.
 
-The app displays the first SM 12.0 GPU's name and driver-reported VRAM. It
-uploads two synthetic rows in the dense engine's packed layout, selects row 1,
-launches two blocks of 256 threads and checks all 512 FP32 values. A pass
-requires exact agreement with signed byte weights times 16 distinct FP16
-scales. Copy the text from the results box to record the outcome. A module
-load, launch or copy error identifies the failing driver call.
+Each path checks 512 and 1536 values using different token indices, strides,
+signed weights and FP16 scales. It also checks 64 bytes past each output.
+The reference must pass before the app runs either modified kernel.
+
+## Failure history and sources
+
+On a 5090 Laptop with driver API 13050 the v4 constant-output control passed
+and the token access probe failed at synchronization with error 700. The
+specific failing instruction remains unknown. NVIDIA documents that this
+error invalidates the process. Reusing that context would invalidate later
+results. See [CUDA result codes](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TYPES.html)
+and [kernel launch parameters](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__EXEC.html).
+The Windows launch passes one pointer to a pinned 32-byte argument block
+as declared by reference.ptx. The packager uses a sign-inverted template
+so executing alternate compiler IR cannot falsely pass the assembly check.
 
 ## Build on Linux x86-64
 
@@ -48,24 +59,10 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=
 ```
 
 The app lands under bin/Release/net8.0-windows/win-x64/publish.
-The packager extracts k_embed_dequant from kernels_sm86.o assembled with
-SASS_SM120. Version 2 stopped with Windows access violation 0xC0000005
-while loading the modified module on a 5090 Laptop. The cause is unconfirmed.
-Version 3 preserves the control's full ELF structure and alternate IR. It
-changes only the native executable section, register count and exit offsets.
-If the driver executes alternate IR, the control values fail the embedding
-comparison. The module buffer remains in native memory through unload.
-
-On a 5090 Laptop with driver API 13050, v3 passed the control and loaded
-the embedding module, then reported CUDA error 715 during cleanup after
-reaching synchronization. The original error was masked. Version 4 tests
-a possible cause. It loads the CUDA global memory descriptor from constant
-offset 0x358 into UR4, waits for scoreboard 1, and points the three loads
-and one store at UR4. The Linux NVRM kernel uses URZ. The eight argument
-loads still move from 0x160 to 0x380. Tests compare the executable section
-with the original dense pack, check probe boundaries and verify that the
-control's other ELF sections are preserved. Windows hardware results for
-this change are pending.
+The packager extracts k_embed_dequant from the SM120 dense object.
+Tests check the original reference, container metadata, register changes,
+the native instruction sequence and the compatibility arithmetic.
+Hardware validation of version 5 is pending.
 
 ## What remains for local Windows inference
 

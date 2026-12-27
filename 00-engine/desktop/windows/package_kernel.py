@@ -25,13 +25,6 @@ def kernel(tmp):
     subprocess.run(["objcopy", "-O", "binary", "-j", ".rodata", obj, raw], check=True)
     code = bytearray(raw.read_bytes()[offsets["k_embed_dequant"]:offsets["k_rmsnorm"]])
     require(len(code) == 768, "review embedding layout")
-    # Change only the eight LDC constant offsets, from NVRM to driver ABI.
-    for i in range(8):
-        pc = 32 + i * 32
-        word, = struct.unpack_from("<Q", code, pc)
-        require(word & 0xfff == 0xb82 and (word >> 40) & 0x3fff == 0x58 + i,
-                "unexpected SM120 argument load")
-        struct.pack_into("<Q", code, pc, word + ((0x380 - 0x160) // 4 << 40))
     # CUDA supplies a global memory descriptor in c[0][0x358]. The direct
     # NVRM path uses URZ instead. Keep these ABI changes local to Windows.
     for pc in (0x120, 0x1b0, 0x1c0, 0x210):
@@ -46,30 +39,19 @@ def kernel(tmp):
 
 def build(tmp):
     code = kernel(tmp)
-    # The unmodified control writes 1.0 to each output. Repeated volatile
-    # stores reserve the text size needed for the native embedding kernel.
-    # The distinct result also identifies drivers that select alternate IR.
-    ptx = tmp / "control.ptx"
-    ptx.write_text(""".version 8.7
-.target sm_120
-.address_size 64
-.visible .entry embed(.param .align 8 .b8 args[32]) {
-.reg .pred skip;
-.reg .b64 p;
-.reg .b32 a, b;
-ld.param.u64 p,[args+8];
-mov.u32 a,%tid.x;
-mov.u32 b,%ctaid.x;
-mad.lo.u32 a,b,256,a;
-ld.param.u32 b,[args+24];
-setp.ge.u32 skip,a,b;
-@skip exit;
-mad.wide.u32 p,a,4,p;
-mov.u32 b,0x3f800000;
-""" + "st.volatile.global.u32 [p],b;\n" * 40 + "ret;\n}\n")
+    source = (HERE / "reference.ptx").read_text()
     target = tmp / "embed.cubin"
-    subprocess.run(["ptxas", "-arch=sm_120", ptx, "-o", target], check=True)
-    image = bytearray(target.read_bytes())
+
+    def compile_ptx(body):
+        path = tmp / "reference.ptx"
+        path.write_text(body)
+        subprocess.run(["ptxas", "-arch=sm_120", path, "-o", target], check=True)
+        return bytearray(target.read_bytes())
+
+    reference = compile_ptx(source)
+    # Keep all arguments live in the compiler-generated layout. Negating
+    # the container's result makes alternate IR execution detectable.
+    image = compile_ptx(source.replace("st.global.f32", "neg.f32 f,f;\nst.global.f32"))
     shoff, = struct.unpack_from("<Q", image, 40)
     size, count, strings = struct.unpack_from("<HHH", image, 58)
     require(size == 64 and count == 22, "expected ptxas 12.8.93 ELF layout")
@@ -80,48 +62,58 @@ mov.u32 b,0x3f800000;
         start, length = headers[names.index(name)][4:]
         return memoryview(image)[start:start+length]
 
-    # Keep the entire section table and the alternate compiler IR intact.
-    # Only the native text, register count and two exit offsets differ.
-    control = bytes(image)
     require(len(section(".nv.constant0.embed")) == 0x3a0, "wrong parameter ABI")
+    text = section(".text.embed")
+    require(len(text) == 640, "unexpected compiler code size")
+    template = bytes(text)
     info = section(".nv.info")
     require(bytes(info[:4]) == bytes.fromhex("042f0800"), "missing register count")
-    struct.pack_into("<I", info, 8, 24)
     func = section(".nv.info.embed")
     off = bytes(func).index(bytes.fromhex("041c0800"))
-    text = section(".text.embed")
-    require(len(text) == 1024, "unexpected text size")
-    # Reuse the control's LDCU.64 UR4 instruction. It sets scoreboard 1.
-    # Wait for it before the original S2R instructions reuse scoreboards.
-    load = bytes(text[0xb0:0xc0])
-    require(struct.unpack("<QQ", load) == (0x00006b00ff0477ac, 0x000e680008000a00),
-            "driver descriptor load changed")
+    require(struct.unpack_from("<II", func, off+4) == (0x60, 0x1d0), "unexpected exits")
+
+    def save(name, exits):
+        struct.pack_into("<II", func, off+4, *exits)
+        target.write_bytes(image)
+        asm = subprocess.check_output(["nvdisasm", target], text=True)
+        slots = re.findall(r"/\*([0-9a-f]+)\*/[^\n]*\bEXIT ;", asm)
+        require([int(x, 16) for x in slots] == list(exits), "unexpected exits")
+        require("desc[URZ]" not in asm and asm.count("desc[UR4]") == 4
+                and "FMUL R10, R10, R1" in asm, "incorrect embedding operation")
+        (HERE / (name + ".cubin")).write_bytes(image)
+
+    # Compatibility path: keep NVIDIA's indexing and address calculation.
+    # Feed the original llm.asm conversion and scaling instructions from
+    # R0/R4 (scoreboards 2/3), then store R10 at the compiler's R2:R3.
+    require(template[0x140:0x150].hex() == "817900080400000000131e0c00a80e00"
+            and template[0x150:0x160].hex() == "817904040400000000151e0c00e20e00",
+            "unexpected compiler load registers or barriers")
+    math = code[0x1e0:0x210]
+    math[4], math[20] = 0, 4
+    math[14] = (math[14] & 0x0f) | 0xc0
+    text[0x190:0x1c0] = math
+    text[0x1c4] = 10
+    save("bridge", (0x60, 0x1d0))
+
+    # Native path: preserve CUDA's stack initialization and load the three
+    # device pointers and dimension/stride pair as four aligned 64-bit values.
     def wait(mask):
         return struct.pack("<QQ", 0x7918, 0x000fe80000000000 | (mask << 52))
 
-    prefix = load + wait(2)
-    struct.pack_into("<II", func, off+4, 0x170, 0x240)
-    nop = code[-16:]
-    for stage in ("state", "weights", "embed"):
-        body = code.copy()
-        if stage == "state":
-            # Store the token ID in R10 without computing the row address.
-            body[0x160:0x1d0] = wait(4) + nop * 6
-            body[0x1e0:0x210] = nop * 3
-        elif stage == "weights":
-            # Keep the wait on the signed byte and half loads. Store R10
-            # as a sign-extended integer without converting or scaling.
-            body[0x1e0:0x210] = wait(3) + nop * 2
-        text[:] = prefix + body + nop * 14
-        target.write_bytes(image)
-        asm = subprocess.check_output(["nvdisasm", target], text=True)
-        require(re.findall(r"/\*([0-9a-f]+)\*/[^\n]*\bEXIT ;", asm) == ["0170", "0240"],
-                "unexpected kernel exits")
-        require("LDCU.64 UR4, c[0x0][0x358]" in asm and "desc[URZ]" not in asm
-                and asm.count("desc[UR4]") == (2 if stage == "state" else 4),
-                "incorrect GPU memory descriptor")
-        (HERE / (stage + ".cubin")).write_bytes(image)
-    (HERE / "control.cubin").write_bytes(control)
+    require(template[:16] == struct.pack("<QQ", 0x0000df00ff017b82, 0x000e220000000800),
+            "unexpected stack initialization")
+    require(template[0x70:0x80] == struct.pack("<QQ", 0x00006b00ff0477ac, 0x000e220008000a00),
+            "unexpected descriptor load")
+    body = template[:16] + wait(1) + template[0x70:0x80] + wait(1)
+    body += code[:32]
+    for i in range(4):
+        low = ((0x380 + 8*i) // 4 << 40) | 0xff007b82 | ((2 + 2*i) << 16)
+        body += struct.pack("<QQ", low, 0x000f640000000a00) + wait(32)
+    body += code[0x120:0x240] + code[-16:] * 8
+    text[:] = body
+    struct.pack_into("<I", info, 8, 24)
+    save("embed", (0x110, 0x1e0))
+    (HERE / "reference.cubin").write_bytes(reference)
 
 
 if __name__ == "__main__":

@@ -7,13 +7,13 @@ internal static class Program
     [STAThread]
     static int Main(string[] args)
     {
-        if (args is ["--worker"])
+        if (args is ["--worker", var stage] && stage is ("reference" or "embed" or "bridge"))
         {
             // A native driver failure can terminate this process. Flush each step first.
             using var output = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
             try
             {
-                Driver.Check(output.WriteLine);
+                Driver.Check(stage, output.WriteLine);
                 output.WriteLine(CheckRunner.Success);
                 return 0;
             }
@@ -66,14 +66,36 @@ internal static class Program
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(result)!);
                 File.WriteAllText(result, "");
-                Record("llm.asm GPU check v4  /  Windows " + Environment.OSVersion.Version);
-                Record("Starting the separate GPU test…");
-                var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!);
-                start.ArgumentList.Add("--worker");
-                await CheckRunner.Run(start, Record, cancel.Token);
+                Record("llm.asm GPU check v5  /  Windows " + Environment.OSVersion.Version);
+                async Task<bool> Check(string stage, string label)
+                {
+                    Record(label);
+                    var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!);
+                    start.ArgumentList.Add("--worker");
+                    start.ArgumentList.Add(stage);
+                    try
+                    {
+                        await CheckRunner.Run(start, Record, cancel.Token);
+                        return true;
+                    }
+                    catch (Exception error) when (!cancel.IsCancellationRequested)
+                    {
+                        Record(error.Message);
+                        return false;
+                    }
+                }
+                // CUDA 700/715 poisons the current process. Each check owns
+                // its context and exits before the next process starts.
+                bool reference = await Check("reference", "1 / NVIDIA embedding reference");
+                bool native = reference && await Check("embed", "2 / llm.asm with Windows pointer loads");
+                bool bridge = reference && !native && await Check("bridge", "3 / llm.asm with NVIDIA addressing");
                 if (window.IsDisposed) return;
-                title.Text = "All GPU checks passed";
-                description.Text = "The llm.asm calculation matched all 512 answers.\nRunning a full language model still needs more development.";
+                title.Text = native ? "Embedding check passed" :
+                    bridge ? "Compatibility mode passed" : "The check didn’t pass";
+                description.Text = native || bridge
+                    ? "All test values matched for the selected path. This tests one calculation, not full chat."
+                    : "The check stopped automatically. Copy the report below.";
+                Record(title.Text);
             }
             catch (Exception ex)
             {
@@ -125,12 +147,12 @@ internal static class Driver
     [DllImport(Lib)] static extern int cuDriverGetVersion(out int version);
     [DllImport(Lib)] static extern int cuCtxSynchronize();
 
-    public static void Check(Action<string> report)
+    public static void Check(string stage, Action<string> report)
     {
-        report("Opening the NVIDIA driver");
+
         Ok(cuInit(0));
         Ok(cuDriverGetVersion(out int version));
-        report($"Driver API {version}  /  Looking for a compatible GPU");
+
         Ok(cuDeviceGetCount(out int count));
         for (int i = 0; i < count; i++)
         {
@@ -140,17 +162,14 @@ internal static class Driver
             var name = new StringBuilder(256);
             Ok(cuDeviceGetName(name, name.Capacity, device));
             Ok(cuDeviceTotalMem_v2(out var bytes, device));
-            report($"{name}   {bytes >> 20} MiB   SM {major}.{minor}");
+            if (stage == "reference") report($"{name}  {bytes >> 20} MiB  SM {major}.{minor}  API {version}");
             if (major != 12 || minor != 0) continue;
-            report("Connecting to the GPU");
+
             Ok(cuDevicePrimaryCtxRetain(out var ctx, device));
             try
             {
                 Ok(cuCtxSetCurrent(ctx));
-                TestModule("control", "NVIDIA control", report);
-                TestModule("state", "Token ID read and write", report);
-                TestModule("weights", "Packed weight loads", report);
-                TestModule("embed", "llm.asm embedding", report);
+                TestModule(stage, report);
             }
             finally { cuCtxSetCurrent(0); cuDevicePrimaryCtxRelease_v2(device); }
             return;
@@ -158,7 +177,7 @@ internal static class Driver
         throw new Exception("No SM 12.0 device found. Check the NVIDIA driver and GPU mode.");
     }
 
-    static void TestModule(string stage, string label, Action<string> report)
+    static void TestModule(string stage, Action<string> report)
     {
         string file = stage + ".cubin";
         using var resource = typeof(Driver).Assembly.GetManifestResourceStream(file)
@@ -170,13 +189,14 @@ internal static class Driver
         try
         {
             Marshal.Copy(image, 0, ptr, image.Length);
-            report($"Loading {label}");
+            report("Loading kernel");
             Ok(cuModuleLoadData(out var module, ptr));
             bool completed = false;
             try
             {
                 Ok(cuModuleGetFunction(out var fn, module, "embed"));
-                Run(fn, stage, report);
+                Run(fn, 512, 1, 0, report);
+                Run(fn, 1536, 2, 32, report);
                 completed = true;
             }
             finally
@@ -188,45 +208,36 @@ internal static class Driver
             }
         }
         finally { Marshal.FreeHGlobal(ptr); }
-        report($"{label} passed  /  512 values checked");
+
     }
 
-    static void Run(nint fn, string stage, Action<string> report)
+    static void Run(nint fn, int dim, int row, int padding, Action<string> report)
     {
-        const int dim = 512, stride = dim + dim / 16, state = 2 * stride, output = state + 16;
-        byte[] data = new byte[output + dim * 4];
-        data[state] = 1; // select the second packed row
-        for (int i = 0; i < dim; i++) data[stride + i] = (byte)i;
+        int stride = dim + dim / 16 + padding, state = (row + 1) * stride, output = state + 16;
+        byte[] data = new byte[output + dim * 4 + 64];
+        data[state] = (byte)row;
+        for (int i = 0; i < dim; i++) data[row * stride + i] = (byte)(i + 17 * row);
         for (int b = 0; b < dim / 32; b++)
-            BitConverter.TryWriteBytes(data.AsSpan(stride + dim + 2*b), (Half)((b+1) / 16f));
+            BitConverter.TryWriteBytes(data.AsSpan(row * stride + dim + 2*b), (Half)((b+1) / 16f));
+        Array.Fill(data, (byte)0xa5, output, dim * 4);
         Ok(cuMemAlloc_v2(out ulong ptr, (nuint)data.Length));
         try
         {
             Ok(cuMemcpyHtoD_v2(ptr, data, (nuint)data.Length));
             // One 32-byte, 8-aligned parameter block matches the engine's cbuf layout.
-            ulong[] args = [ptr, ptr + output, ptr + state, ((ulong)stride << 32) | dim];
+            ulong[] args = [ptr, ptr + (ulong)output, ptr + (ulong)state, ((ulong)stride << 32) | (uint)dim];
             var pin = GCHandle.Alloc(args, GCHandleType.Pinned);
-            try { Ok(cuLaunchKernel(fn, dim / 256, 1, 1, 256, 1, 1, 0, 0, [pin.AddrOfPinnedObject()], 0)); }
+            try { Ok(cuLaunchKernel(fn, (uint)dim / 256, 1, 1, 256, 1, 1, 0, 0, [pin.AddrOfPinnedObject()], 0)); }
             finally { pin.Free(); }
-            report("Waiting for the GPU");
+            report($"Checking {dim} values");
             Ok(cuCtxSynchronize());
-            float[] values = new float[dim];
-            Ok(cuMemcpyDtoH_v2(values, ptr + output, dim * 4));
-            if (stage != "control" && values.All(value => value == 1f))
-                throw new Exception("The driver ran the control calculation instead of llm.asm.");
-            for (int i = 0; i < dim; i++)
+            float[] values = new float[dim + 16];
+            Ok(cuMemcpyDtoH_v2(values, ptr + (ulong)output, (nuint)values.Length * 4));
+            for (int i = 0; i < values.Length; i++)
             {
-                int expected = stage switch
-                {
-                    "control" => BitConverter.SingleToInt32Bits(1f),
-                    "state" => 1,
-                    "weights" => (sbyte)i,
-                    "embed" => BitConverter.SingleToInt32Bits((sbyte)i * ((i / 32 + 1) / 16f)),
-                    _ => throw new InvalidOperationException()
-                };
-                int actual = BitConverter.SingleToInt32Bits(values[i]);
-                if (actual != expected)
-                    throw new Exception($"Element {i} expected 0x{expected:X8}, got 0x{actual:X8}.");
+                float expected = i >= dim ? 0 : (sbyte)(i + 17 * row) * ((i / 32 + 1) / 16f);
+                if (values[i] != expected)
+                    throw new Exception($"Element {i} expected {expected}, got {values[i]}.");
             }
         }
         finally { cuMemFree_v2(ptr); }

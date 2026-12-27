@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 internal static class CheckRunner
 {
-    public const string Success = "PASS   k_embed_dequant   512/512 values match exactly.";
+    public const string Success = "PASS  2048 values and output bounds verified.";
 
     public static async Task Run(ProcessStartInfo start, Action<string> log,
         CancellationToken cancel, int timeoutMs = 60000)

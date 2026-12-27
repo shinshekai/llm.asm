@@ -1,0 +1,36 @@
+.version 8.7
+.target sm_120
+.address_size 64
+.visible .entry embed(.param .align 8 .b8 args[32]) {
+.reg .pred skip;
+.reg .b64 emb,out,state,addr,tmp;
+.reg .b32 i,b,dim,stride,id,v,t;
+.reg .b16 h;
+.reg .f32 f,s;
+ld.param.u64 emb,[args];
+ld.param.u64 out,[args+8];
+ld.param.u64 state,[args+16];
+ld.param.u32 dim,[args+24];
+ld.param.u32 stride,[args+28];
+mov.u32 i,%tid.x;
+mov.u32 b,%ctaid.x;
+mad.lo.u32 i,b,256,i;
+setp.ge.u32 skip,i,dim;
+@skip exit;
+ld.global.u32 id,[state];
+mad.wide.u32 emb,id,stride,emb;
+cvt.u64.u32 tmp,i;
+add.u64 addr,emb,tmp;
+ld.global.s8 v,[addr];
+shr.u32 t,i,5;
+mad.lo.u32 t,t,2,dim;
+cvt.u64.u32 tmp,t;
+add.u64 addr,emb,tmp;
+ld.global.u16 h,[addr];
+cvt.rn.f32.s32 f,v;
+cvt.f32.f16 s,h;
+mul.f32 f,f,s;
+mad.wide.u32 out,i,4,out;
+st.global.f32 [out],f;
+ret;
+}
