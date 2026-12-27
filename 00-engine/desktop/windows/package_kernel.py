@@ -37,22 +37,27 @@ def kernel(tmp):
 
 def build(tmp):
     code = kernel(tmp)
-    # Generate an ELF container with one 32-byte argument and two exit records.
-    # The placeholder body is completely replaced before the image is saved.
-    ptx = tmp / "container.ptx"
+    # The unmodified control writes 1.0 to each output. Repeated volatile
+    # stores reserve the text size needed for the native embedding kernel.
+    # The distinct result also identifies drivers that select alternate IR.
+    ptx = tmp / "control.ptx"
     ptx.write_text(""".version 8.7
 .target sm_120
 .address_size 64
 .visible .entry embed(.param .align 8 .b8 args[32]) {
 .reg .pred skip;
 .reg .b64 p;
-.reg .b32 a;
-ld.param.u64 p,[args];
+.reg .b32 a, b;
+ld.param.u64 p,[args+8];
 mov.u32 a,%tid.x;
-setp.ge.u32 skip,a,256;
+mov.u32 b,%ctaid.x;
+mad.lo.u32 a,b,256,a;
+ld.param.u32 b,[args+24];
+setp.ge.u32 skip,a,b;
 @skip exit;
-ld.param.u32 a,[args+24];
-""" + "".join(f"st.volatile.global.u32 [p+{4*i}],a;\n" for i in range(42)) + "ret;\n}\n")
+mad.wide.u32 p,a,4,p;
+mov.u32 b,0x3f800000;
+""" + "st.volatile.global.u32 [p],b;\n" * 40 + "ret;\n}\n")
     target = tmp / "embed.cubin"
     subprocess.run(["ptxas", "-arch=sm_120", ptx, "-o", target], check=True)
     image = bytearray(target.read_bytes())
@@ -66,12 +71,9 @@ ld.param.u32 a,[args+24];
         start, length = headers[names.index(name)][4:]
         return memoryview(image)[start:start+length]
 
-    # Drop the alternate compiler IR so only the hand-assembled path is available.
-    require(all(n.startswith((".nv.merc.", ".nv.capmerc.")) for n in names[15:]),
-            "unexpected trailing sections")
-    struct.pack_into("<H", image, 60, 15)
-    for name in names[15:]:
-        section(name)[:] = bytes(len(section(name)))
+    # Keep the entire section table and the alternate compiler IR intact.
+    # Only the native text, register count and two exit offsets differ.
+    control = bytes(image)
     require(len(section(".nv.constant0.embed")) == 0x3a0, "wrong parameter ABI")
     info = section(".nv.info")
     require(bytes(info[:4]) == bytes.fromhex("042f0800"), "missing register count")
@@ -87,6 +89,7 @@ ld.param.u32 a,[args+24];
     require(re.findall(r"/\*([0-9a-f]+)\*/[^\n]*\bEXIT ;", asm) == ["0150", "0220"],
             "unexpected kernel exits")
     require("STG.E" in asm and "c[0x0][0x39c]" in asm, "missing store or arguments")
+    (HERE / "control.cubin").write_bytes(control)
     (HERE / "embed.cubin").write_bytes(image)
 
 

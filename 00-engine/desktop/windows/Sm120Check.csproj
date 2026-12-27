@@ -9,5 +9,8 @@
     <AssemblyName>Sm120Check</AssemblyName>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
-  <ItemGroup><EmbeddedResource Include="embed.cubin" LogicalName="embed.cubin" /></ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="embed.cubin" LogicalName="embed.cubin" />
+    <EmbeddedResource Include="control.cubin" LogicalName="control.cubin" />
+  </ItemGroup>
 </Project>

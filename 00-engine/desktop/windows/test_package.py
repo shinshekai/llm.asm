@@ -9,6 +9,27 @@ from package_kernel import DENSE, HERE
 
 
 class KernelImage(unittest.TestCase):
+    def test_preserved_container(self):
+        # v2 truncated the ELF section count and cleared the alternate IR.
+        # Only native code, register count and exit offsets may change.
+        control = bytearray((HERE / "control.cubin").read_bytes())
+        actual = (HERE / "embed.cubin").read_bytes()
+        base, = struct.unpack_from("<Q", control, 40)
+        size, count, strings = struct.unpack_from("<HHH", control, 58)
+        self.assertEqual(count, 22)
+        headers = [struct.unpack_from("<IIQQQQ", control, base+i*size) for i in range(count)]
+        table = headers[strings][4]
+        sections = {control[table+h[0]:].split(b"\0", 1)[0].decode(): h[4:] for h in headers}
+        self.assertIn(".nv.capmerc.text.embed", sections)
+        text, length = sections[".text.embed"]
+        control[text:text+length] = actual[text:text+length]
+        info, _ = sections[".nv.info"]
+        struct.pack_into("<I", control, info+8, 24)
+        func, length = sections[".nv.info.embed"]
+        exits = control.index(bytes.fromhex("041c0800"), func, func+length)
+        struct.pack_into("<II", control, exits+4, 0x150, 0x220)
+        self.assertEqual(actual, bytes(control))
+
     def test_relocation(self):
         with tempfile.TemporaryDirectory() as folder:
             raw = Path(folder) / "kernel"

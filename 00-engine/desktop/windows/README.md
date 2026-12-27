@@ -10,7 +10,7 @@ launch llm.asm SASS. It is separate from the project's zero-CUDA Linux engine.
 Use a current NVIDIA Windows driver on an SM 12.0 GPU. Double-click Sm120Check.exe. The check starts automatically.
 Select **Copy result** to copy the result to your clipboard.
 
-Version 2 runs the GPU code in a separate process. The window reports the
+Version 3 runs the GPU code in a separate process. The window reports the
 last step and exit code if the worker dies, and stops waiting after 60 seconds.
 It replaces the local report at `%LOCALAPPDATA%\Sm120Check\Result.txt` on
 each run. If the window disappears, double-click **Open saved result.cmd**
@@ -21,6 +21,11 @@ No administrator access, network, model, Python,
 CUDA toolkit or Linux host is required. The executable is unsigned and has
 only been cross-compiled and statically checked. Windows driver acceptance
 and hardware correctness are unverified.
+
+The first test runs an unmodified ptxas control that writes 1.0 to all 512
+outputs. The second runs the llm.asm embedding operation with fresh buffers.
+The report identifies the module being loaded, so a crash in either driver
+call can be distinguished from a calculation failure.
 
 The app displays the first SM 12.0 GPU's name and driver-reported VRAM. It
 uploads two synthetic rows in the dense engine's packed layout, selects row 1,
@@ -42,9 +47,12 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=
 
 The app lands under bin/Release/net8.0-windows/win-x64/publish.
 The packager extracts k_embed_dequant from kernels_sm86.o assembled with
-SASS_SM120. It uses ptxas solely to create a container, removes the alternate
-IR and replaces the entire executable section with the repository's SASS
-and NOP padding. The only operand changes are eight constant-buffer loads
+SASS_SM120. Version 2 stopped with Windows access violation 0xC0000005
+while loading the modified module on a 5090 Laptop. The cause is unconfirmed.
+Version 3 preserves the control's full ELF structure and alternate IR. It
+changes only the native executable section, register count and exit offsets.
+If the driver executes alternate IR, the control values fail the embedding
+comparison. The module buffer remains in native memory through unload. The only operand changes are eight constant-buffer loads
 relocated from the Linux argument base 0x160 to the driver ABI at 0x380.
 The test compares the loadable text segment with the original machine code.
 

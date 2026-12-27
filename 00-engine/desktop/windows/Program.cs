@@ -27,7 +27,7 @@ internal static class Program
         using var cancel = new CancellationTokenSource();
         ApplicationConfiguration.Initialize();
         var window = new Form {
-            Text = "llm.asm  /  Blackwell", ClientSize = new Size(710, 430),
+            Text = "llm.asm  /  Blackwell", ClientSize = new Size(760, 620),
             MinimumSize = new Size(610, 410), Padding = new Padding(24),
             BackColor = Color.FromArgb(18, 25, 35), ForeColor = Color.White,
             Font = new Font("Segoe UI", 11)
@@ -66,14 +66,14 @@ internal static class Program
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(result)!);
                 File.WriteAllText(result, "");
-                Record("llm.asm GPU check v2  /  Windows " + Environment.OSVersion.Version);
+                Record("llm.asm GPU check v3  /  Windows " + Environment.OSVersion.Version);
                 Record("Starting the separate GPU test…");
                 var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!);
                 start.ArgumentList.Add("--worker");
                 await CheckRunner.Run(start, Record, cancel.Token);
                 if (window.IsDisposed) return;
-                title.Text = "Your graphics card passed";
-                description.Text = "All 512 answers matched. This confirms one calculation works.\nRunning a full language model still needs more development.";
+                title.Text = "Both GPU checks passed";
+                description.Text = "Both checks passed. The llm.asm calculation matched all 512 answers.\nRunning a full language model still needs more development.";
             }
             catch (Exception ex)
             {
@@ -103,7 +103,7 @@ internal static class Driver
     [DllImport(Lib)] static extern int cuDevicePrimaryCtxRetain(out nint ctx, int device);
     [DllImport(Lib)] static extern int cuDevicePrimaryCtxRelease_v2(int device);
     [DllImport(Lib)] static extern int cuCtxSetCurrent(nint ctx);
-    [DllImport(Lib)] static extern int cuModuleLoadData(out nint module, byte[] image);
+    [DllImport(Lib)] static extern int cuModuleLoadData(out nint module, nint image);
     [DllImport(Lib)] static extern int cuModuleGetFunction(out nint function, nint module, string name);
     [DllImport(Lib)] static extern int cuModuleUnload(nint module);
     [DllImport(Lib)] static extern int cuMemAlloc_v2(out ulong ptr, nuint size);
@@ -146,18 +146,8 @@ internal static class Driver
             try
             {
                 Ok(cuCtxSetCurrent(ctx));
-                using var resource = typeof(Driver).Assembly.GetManifestResourceStream("embed.cubin")!;
-                byte[] image = new byte[resource.Length];
-                resource.ReadExactly(image);
-                report("Loading the llm.asm kernel");
-                Ok(cuModuleLoadData(out var module, image));
-                try
-                {
-                    report("Finding the embedding function");
-                    Ok(cuModuleGetFunction(out var fn, module, "embed"));
-                    Run(fn, report);
-                }
-                finally { report("Unloading the kernel"); cuModuleUnload(module); }
+                TestModule(true, report);
+                TestModule(false, report);
             }
             finally { report("Disconnecting from the GPU"); cuCtxSetCurrent(0); cuDevicePrimaryCtxRelease_v2(device); }
             return;
@@ -165,7 +155,38 @@ internal static class Driver
         throw new Exception("No SM 12.0 device found. Check the NVIDIA driver and GPU mode.");
     }
 
-    static void Run(nint fn, Action<string> report)
+    static void TestModule(bool control, Action<string> report)
+    {
+        string file = control ? "control.cubin" : "embed.cubin";
+        string label = control ? "NVIDIA control" : "llm.asm";
+        using var resource = typeof(Driver).Assembly.GetManifestResourceStream(file)
+            ?? throw new InvalidDataException($"Missing {file}");
+        byte[] image = new byte[resource.Length];
+        resource.ReadExactly(image);
+        // Keep a stable, aligned native address for the full module lifetime.
+        var ptr = Marshal.AllocHGlobal(image.Length);
+        try
+        {
+            Marshal.Copy(image, 0, ptr, image.Length);
+            report($"Loading {label}");
+            Ok(cuModuleLoadData(out var module, ptr));
+            try
+            {
+                report($"Looking up {label} function");
+                Ok(cuModuleGetFunction(out var fn, module, "embed"));
+                Run(fn, control, report);
+            }
+            finally
+            {
+                report($"Unloading {label}");
+                Ok(cuModuleUnload(module));
+            }
+        }
+        finally { Marshal.FreeHGlobal(ptr); }
+        report($"{label} passed  /  512 values checked");
+    }
+
+    static void Run(nint fn, bool control, Action<string> report)
     {
         const int dim = 512, stride = dim + dim / 16, state = 2 * stride, output = state + 16;
         byte[] data = new byte[output + dim * 4];
@@ -190,9 +211,11 @@ internal static class Driver
             float[] values = new float[dim];
             report("Reading the result");
             Ok(cuMemcpyDtoH_v2(values, ptr + output, dim * 4));
+            if (!control && values.All(value => value == 1f))
+                throw new Exception("The driver ran the control calculation instead of llm.asm.");
             for (int i = 0; i < dim; i++)
             {
-                float expected = (sbyte)i * ((i / 32 + 1) / 16f);
+                float expected = control ? 1f : (sbyte)i * ((i / 32 + 1) / 16f);
                 if (values[i] != expected)
                     throw new Exception($"Element {i} expected {expected}, got {values[i]}.");
             }
