@@ -1,4 +1,5 @@
 <div align="center">
+<a href="desktop/windows/README.md">Windows 11 SM120 diagnostic</a> ·
 <a href="desktop/README.md">RTX 5090 Linux desktop chat and setup</a>
 
 # `llm.asm`
