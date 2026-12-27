@@ -1,4 +1,5 @@
 <div align="center">
+<a href="desktop/README.md">RTX 5090 Linux desktop chat and setup</a>
 
 # `llm.asm`
 
