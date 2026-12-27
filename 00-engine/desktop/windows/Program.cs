@@ -5,8 +5,26 @@ using System.Text;
 internal static class Program
 {
     [STAThread]
-    static void Main()
+    static int Main(string[] args)
     {
+        if (args is ["--worker"])
+        {
+            // A native driver failure can terminate this process. Flush each step first.
+            using var output = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
+            try
+            {
+                Driver.Check(output.WriteLine);
+                output.WriteLine(CheckRunner.Success);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                output.WriteLine(ex is DllNotFoundException
+                    ? "Windows could not load the NVIDIA graphics driver." : ex.Message);
+                return 1;
+            }
+        }
+        using var cancel = new CancellationTokenSource();
         ApplicationConfiguration.Initialize();
         var window = new Form {
             Text = "llm.asm  /  Blackwell", ClientSize = new Size(710, 430),
@@ -33,14 +51,26 @@ internal static class Program
             }
             catch (ExternalException) { copy.Text = "Clipboard busy. Click to try again"; }
         };
+        window.FormClosed += (_, _) => cancel.Cancel();
         window.Shown += async (_, _) => {
-            log.Text = "Looking for your NVIDIA graphics card…\r\n";
-            IProgress<string> progress = new Progress<string>(s => {
-                if (!log.IsDisposed) log.AppendText(s + "\r\n");
-            });
+            string result = Path.Combine(Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData), "Sm120Check", "Result.txt");
+            void Record(string line)
+            {
+                if (!log.IsDisposed) log.AppendText(line + Environment.NewLine);
+                try { File.AppendAllText(result, line + Environment.NewLine); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
             try
             {
-                await Task.Run(() => Driver.Check(progress));
+                Directory.CreateDirectory(Path.GetDirectoryName(result)!);
+                File.WriteAllText(result, "");
+                Record("llm.asm GPU check v2  /  Windows " + Environment.OSVersion.Version);
+                Record("Starting the separate GPU test…");
+                var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!);
+                start.ArgumentList.Add("--worker");
+                await CheckRunner.Run(start, Record, cancel.Token);
                 if (window.IsDisposed) return;
                 title.Text = "Your graphics card passed";
                 description.Text = "All 512 answers matched. This confirms one calculation works.\nRunning a full language model still needs more development.";
@@ -50,15 +80,14 @@ internal static class Program
                 if (window.IsDisposed) return;
                 title.Text = "The check didn’t pass";
                 description.Text = "This doesn’t mean your laptop is broken.\nCopy the result below so we can see what happened.";
-                log.AppendText(ex is DllNotFoundException
-                    ? "Windows could not load the NVIDIA graphics driver."
-                    : ex.Message);
+                Record(ex.Message);
             }
             if (window.IsDisposed) return;
             copy.Text = "Copy result";
             copy.Enabled = true;
         };
         Application.Run(window);
+        return 0;
     }
 }
 
@@ -92,9 +121,15 @@ internal static class Driver
         throw new Exception($"{call.Split('(')[0]} returned {rc} {Marshal.PtrToStringAnsi(name)}");
     }
 
-    public static void Check(IProgress<string> report)
+    [DllImport(Lib)] static extern int cuDriverGetVersion(out int version);
+    [DllImport(Lib)] static extern int cuCtxSynchronize();
+
+    public static void Check(Action<string> report)
     {
+        report("Opening the NVIDIA driver");
         Ok(cuInit(0));
+        Ok(cuDriverGetVersion(out int version));
+        report($"Driver API {version}  /  Looking for a compatible GPU");
         Ok(cuDeviceGetCount(out int count));
         for (int i = 0; i < count; i++)
         {
@@ -104,8 +139,9 @@ internal static class Driver
             var name = new StringBuilder(256);
             Ok(cuDeviceGetName(name, name.Capacity, device));
             Ok(cuDeviceTotalMem_v2(out var bytes, device));
-            report.Report($"{name}   {bytes >> 20} MiB   SM {major}.{minor}");
+            report($"{name}   {bytes >> 20} MiB   SM {major}.{minor}");
             if (major != 12 || minor != 0) continue;
+            report("Connecting to the GPU");
             Ok(cuDevicePrimaryCtxRetain(out var ctx, device));
             try
             {
@@ -113,22 +149,23 @@ internal static class Driver
                 using var resource = typeof(Driver).Assembly.GetManifestResourceStream("embed.cubin")!;
                 byte[] image = new byte[resource.Length];
                 resource.ReadExactly(image);
+                report("Loading the llm.asm kernel");
                 Ok(cuModuleLoadData(out var module, image));
                 try
                 {
+                    report("Finding the embedding function");
                     Ok(cuModuleGetFunction(out var fn, module, "embed"));
-                    Run(fn);
-                    report.Report("PASS   k_embed_dequant   512/512 values match exactly.");
+                    Run(fn, report);
                 }
-                finally { cuModuleUnload(module); }
+                finally { report("Unloading the kernel"); cuModuleUnload(module); }
             }
-            finally { cuCtxSetCurrent(0); cuDevicePrimaryCtxRelease_v2(device); }
+            finally { report("Disconnecting from the GPU"); cuCtxSetCurrent(0); cuDevicePrimaryCtxRelease_v2(device); }
             return;
         }
         throw new Exception("No SM 12.0 device found. Check the NVIDIA driver and GPU mode.");
     }
 
-    static void Run(nint fn)
+    static void Run(nint fn, Action<string> report)
     {
         const int dim = 512, stride = dim + dim / 16, state = 2 * stride, output = state + 16;
         byte[] data = new byte[output + dim * 4];
@@ -136,16 +173,22 @@ internal static class Driver
         for (int i = 0; i < dim; i++) data[stride + i] = (byte)i;
         for (int b = 0; b < dim / 32; b++)
             BitConverter.TryWriteBytes(data.AsSpan(stride + dim + 2*b), (Half)((b+1) / 16f));
+        report("Allocating GPU memory");
         Ok(cuMemAlloc_v2(out ulong ptr, (nuint)data.Length));
         try
         {
+            report("Copying test values to the GPU");
             Ok(cuMemcpyHtoD_v2(ptr, data, (nuint)data.Length));
             // One 32-byte, 8-aligned parameter block matches the engine's cbuf layout.
             ulong[] args = [ptr, ptr + output, ptr + state, ((ulong)stride << 32) | dim];
             var pin = GCHandle.Alloc(args, GCHandleType.Pinned);
+            report("Starting the calculation");
             try { Ok(cuLaunchKernel(fn, dim / 256, 1, 1, 256, 1, 1, 0, 0, [pin.AddrOfPinnedObject()], 0)); }
             finally { pin.Free(); }
+            report("Waiting for the GPU");
+            Ok(cuCtxSynchronize());
             float[] values = new float[dim];
+            report("Reading the result");
             Ok(cuMemcpyDtoH_v2(values, ptr + output, dim * 4));
             for (int i = 0; i < dim; i++)
             {
@@ -154,6 +197,6 @@ internal static class Driver
                     throw new Exception($"Element {i} expected {expected}, got {values[i]}.");
             }
         }
-        finally { cuMemFree_v2(ptr); }
+        finally { report("Releasing GPU memory"); cuMemFree_v2(ptr); }
     }
 }

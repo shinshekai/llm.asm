@@ -8,7 +8,16 @@ launch llm.asm SASS. It is separate from the project's zero-CUDA Linux engine.
 ## Run
 
 Use a current NVIDIA Windows driver on an SM 12.0 GPU. Double-click Sm120Check.exe. The check starts automatically.
-Select **Copy result** to copy the result to your clipboard. No administrator access, network, model, Python,
+Select **Copy result** to copy the result to your clipboard.
+
+Version 2 runs the GPU code in a separate process. The window reports the
+last step and exit code if the worker dies, and stops waiting after 60 seconds.
+It replaces the local report at `%LOCALAPPDATA%\Sm120Check\Result.txt` on
+each run. If the window disappears, double-click **Open saved result.cmd**
+to view the latest report without repeating the GPU test. The report stays
+on this computer unless you choose to share it.
+
+No administrator access, network, model, Python,
 CUDA toolkit or Linux host is required. The executable is unsigned and has
 only been cross-compiled and statically checked. Windows driver acceptance
 and hardware correctness are unverified.
