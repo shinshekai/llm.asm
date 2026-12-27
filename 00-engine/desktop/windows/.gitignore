@@ -3,3 +3,5 @@ obj/
 runtime/
 embed.cubin
 control.cubin
+state.cubin
+weights.cubin

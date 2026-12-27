@@ -66,14 +66,14 @@ internal static class Program
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(result)!);
                 File.WriteAllText(result, "");
-                Record("llm.asm GPU check v3  /  Windows " + Environment.OSVersion.Version);
+                Record("llm.asm GPU check v4  /  Windows " + Environment.OSVersion.Version);
                 Record("Starting the separate GPU test…");
                 var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!);
                 start.ArgumentList.Add("--worker");
                 await CheckRunner.Run(start, Record, cancel.Token);
                 if (window.IsDisposed) return;
-                title.Text = "Both GPU checks passed";
-                description.Text = "Both checks passed. The llm.asm calculation matched all 512 answers.\nRunning a full language model still needs more development.";
+                title.Text = "All GPU checks passed";
+                description.Text = "The llm.asm calculation matched all 512 answers.\nRunning a full language model still needs more development.";
             }
             catch (Exception ex)
             {
@@ -118,7 +118,8 @@ internal static class Driver
     {
         if (rc == 0) return;
         cuGetErrorName(rc, out var name);
-        throw new Exception($"{call.Split('(')[0]} returned {rc} {Marshal.PtrToStringAnsi(name)}");
+        string error = $"{call.Split('(')[0]} returned {rc} {Marshal.PtrToStringAnsi(name)}";
+        throw new Exception(error);
     }
 
     [DllImport(Lib)] static extern int cuDriverGetVersion(out int version);
@@ -146,19 +147,20 @@ internal static class Driver
             try
             {
                 Ok(cuCtxSetCurrent(ctx));
-                TestModule(true, report);
-                TestModule(false, report);
+                TestModule("control", "NVIDIA control", report);
+                TestModule("state", "Token ID read and write", report);
+                TestModule("weights", "Packed weight loads", report);
+                TestModule("embed", "llm.asm embedding", report);
             }
-            finally { report("Disconnecting from the GPU"); cuCtxSetCurrent(0); cuDevicePrimaryCtxRelease_v2(device); }
+            finally { cuCtxSetCurrent(0); cuDevicePrimaryCtxRelease_v2(device); }
             return;
         }
         throw new Exception("No SM 12.0 device found. Check the NVIDIA driver and GPU mode.");
     }
 
-    static void TestModule(bool control, Action<string> report)
+    static void TestModule(string stage, string label, Action<string> report)
     {
-        string file = control ? "control.cubin" : "embed.cubin";
-        string label = control ? "NVIDIA control" : "llm.asm";
+        string file = stage + ".cubin";
         using var resource = typeof(Driver).Assembly.GetManifestResourceStream(file)
             ?? throw new InvalidDataException($"Missing {file}");
         byte[] image = new byte[resource.Length];
@@ -170,23 +172,26 @@ internal static class Driver
             Marshal.Copy(image, 0, ptr, image.Length);
             report($"Loading {label}");
             Ok(cuModuleLoadData(out var module, ptr));
+            bool completed = false;
             try
             {
-                report($"Looking up {label} function");
                 Ok(cuModuleGetFunction(out var fn, module, "embed"));
-                Run(fn, control, report);
+                Run(fn, stage, report);
+                completed = true;
             }
             finally
             {
-                report($"Unloading {label}");
-                Ok(cuModuleUnload(module));
+                // CUDA can repeat an earlier asynchronous failure at unload.
+                // Keep the original exception and its call site in that case.
+                int rc = cuModuleUnload(module);
+                if (completed) Ok(rc, "cuModuleUnload");
             }
         }
         finally { Marshal.FreeHGlobal(ptr); }
         report($"{label} passed  /  512 values checked");
     }
 
-    static void Run(nint fn, bool control, Action<string> report)
+    static void Run(nint fn, string stage, Action<string> report)
     {
         const int dim = 512, stride = dim + dim / 16, state = 2 * stride, output = state + 16;
         byte[] data = new byte[output + dim * 4];
@@ -194,32 +199,36 @@ internal static class Driver
         for (int i = 0; i < dim; i++) data[stride + i] = (byte)i;
         for (int b = 0; b < dim / 32; b++)
             BitConverter.TryWriteBytes(data.AsSpan(stride + dim + 2*b), (Half)((b+1) / 16f));
-        report("Allocating GPU memory");
         Ok(cuMemAlloc_v2(out ulong ptr, (nuint)data.Length));
         try
         {
-            report("Copying test values to the GPU");
             Ok(cuMemcpyHtoD_v2(ptr, data, (nuint)data.Length));
             // One 32-byte, 8-aligned parameter block matches the engine's cbuf layout.
             ulong[] args = [ptr, ptr + output, ptr + state, ((ulong)stride << 32) | dim];
             var pin = GCHandle.Alloc(args, GCHandleType.Pinned);
-            report("Starting the calculation");
             try { Ok(cuLaunchKernel(fn, dim / 256, 1, 1, 256, 1, 1, 0, 0, [pin.AddrOfPinnedObject()], 0)); }
             finally { pin.Free(); }
             report("Waiting for the GPU");
             Ok(cuCtxSynchronize());
             float[] values = new float[dim];
-            report("Reading the result");
             Ok(cuMemcpyDtoH_v2(values, ptr + output, dim * 4));
-            if (!control && values.All(value => value == 1f))
+            if (stage != "control" && values.All(value => value == 1f))
                 throw new Exception("The driver ran the control calculation instead of llm.asm.");
             for (int i = 0; i < dim; i++)
             {
-                float expected = control ? 1f : (sbyte)i * ((i / 32 + 1) / 16f);
-                if (values[i] != expected)
-                    throw new Exception($"Element {i} expected {expected}, got {values[i]}.");
+                int expected = stage switch
+                {
+                    "control" => BitConverter.SingleToInt32Bits(1f),
+                    "state" => 1,
+                    "weights" => (sbyte)i,
+                    "embed" => BitConverter.SingleToInt32Bits((sbyte)i * ((i / 32 + 1) / 16f)),
+                    _ => throw new InvalidOperationException()
+                };
+                int actual = BitConverter.SingleToInt32Bits(values[i]);
+                if (actual != expected)
+                    throw new Exception($"Element {i} expected 0x{expected:X8}, got 0x{actual:X8}.");
             }
         }
-        finally { report("Releasing GPU memory"); cuMemFree_v2(ptr); }
+        finally { cuMemFree_v2(ptr); }
     }
 }

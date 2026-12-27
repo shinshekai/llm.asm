@@ -32,6 +32,15 @@ def kernel(tmp):
         require(word & 0xfff == 0xb82 and (word >> 40) & 0x3fff == 0x58 + i,
                 "unexpected SM120 argument load")
         struct.pack_into("<Q", code, pc, word + ((0x380 - 0x160) // 4 << 40))
+    # CUDA supplies a global memory descriptor in c[0][0x358]. The direct
+    # NVRM path uses URZ instead. Keep these ABI changes local to Windows.
+    for pc in (0x120, 0x1b0, 0x1c0, 0x210):
+        store = pc == 0x210
+        opcode = struct.unpack_from("<H", code, pc)[0]
+        field = pc + (8 if store else 4)
+        require(opcode == (0x7986 if store else 0x7981) and code[field] == 255,
+                "unexpected global memory operation")
+        code[field] = 4
     return code
 
 
@@ -80,17 +89,39 @@ mov.u32 b,0x3f800000;
     struct.pack_into("<I", info, 8, 24)
     func = section(".nv.info.embed")
     off = bytes(func).index(bytes.fromhex("041c0800"))
-    struct.pack_into("<II", func, off+4, 0x150, 0x220)
     text = section(".text.embed")
     require(len(text) == 1024, "unexpected text size")
-    text[:] = code + code[-16:] * 16
-    target.write_bytes(image)
-    asm = subprocess.check_output(["nvdisasm", target], text=True)
-    require(re.findall(r"/\*([0-9a-f]+)\*/[^\n]*\bEXIT ;", asm) == ["0150", "0220"],
-            "unexpected kernel exits")
-    require("STG.E" in asm and "c[0x0][0x39c]" in asm, "missing store or arguments")
+    # Reuse the control's LDCU.64 UR4 instruction. It sets scoreboard 1.
+    # Wait for it before the original S2R instructions reuse scoreboards.
+    load = bytes(text[0xb0:0xc0])
+    require(struct.unpack("<QQ", load) == (0x00006b00ff0477ac, 0x000e680008000a00),
+            "driver descriptor load changed")
+    def wait(mask):
+        return struct.pack("<QQ", 0x7918, 0x000fe80000000000 | (mask << 52))
+
+    prefix = load + wait(2)
+    struct.pack_into("<II", func, off+4, 0x170, 0x240)
+    nop = code[-16:]
+    for stage in ("state", "weights", "embed"):
+        body = code.copy()
+        if stage == "state":
+            # Store the token ID in R10 without computing the row address.
+            body[0x160:0x1d0] = wait(4) + nop * 6
+            body[0x1e0:0x210] = nop * 3
+        elif stage == "weights":
+            # Keep the wait on the signed byte and half loads. Store R10
+            # as a sign-extended integer without converting or scaling.
+            body[0x1e0:0x210] = wait(3) + nop * 2
+        text[:] = prefix + body + nop * 14
+        target.write_bytes(image)
+        asm = subprocess.check_output(["nvdisasm", target], text=True)
+        require(re.findall(r"/\*([0-9a-f]+)\*/[^\n]*\bEXIT ;", asm) == ["0170", "0240"],
+                "unexpected kernel exits")
+        require("LDCU.64 UR4, c[0x0][0x358]" in asm and "desc[URZ]" not in asm
+                and asm.count("desc[UR4]") == (2 if stage == "state" else 4),
+                "incorrect GPU memory descriptor")
+        (HERE / (stage + ".cubin")).write_bytes(image)
     (HERE / "control.cubin").write_bytes(control)
-    (HERE / "embed.cubin").write_bytes(image)
 
 
 if __name__ == "__main__":

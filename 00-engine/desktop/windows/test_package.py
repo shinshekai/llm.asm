@@ -27,7 +27,7 @@ class KernelImage(unittest.TestCase):
         struct.pack_into("<I", control, info+8, 24)
         func, length = sections[".nv.info.embed"]
         exits = control.index(bytes.fromhex("041c0800"), func, func+length)
-        struct.pack_into("<II", control, exits+4, 0x150, 0x220)
+        struct.pack_into("<II", control, exits+4, 0x170, 0x240)
         self.assertEqual(actual, bytes(control))
 
     def test_relocation(self):
@@ -47,7 +47,30 @@ class KernelImage(unittest.TestCase):
             index = (2 + 2*i)*16 + 5
             self.assertEqual(expected[index:index+2], (0x58+i).to_bytes(2, "little"))
             expected[index:index+2] = (0xe0+i).to_bytes(2, "little")
-        self.assertEqual(actual, expected + expected[-16:]*16)
+        # Three global loads and one store use the driver's UR4 descriptor.
+        for offset in (0x124, 0x1b4, 0x1c4, 0x218):
+            self.assertEqual(expected[offset], 255)
+            expected[offset] = 4
+        prefix = struct.pack("<QQQQ", 0x00006b00ff0477ac, 0x000e680008000a00,
+                             0x7918, 0x002fe80000000000)
+        self.assertEqual(actual, prefix + expected + expected[-16:]*14)
+
+    def test_probe_boundaries(self):
+        image = (HERE / "embed.cubin").read_bytes()
+        base, = struct.unpack_from("<Q", image, 40)
+        text, = struct.unpack_from("<Q", image, base + 12*64 + 24)
+        body = text + 32
+        for stage, mask in (("state", 4), ("weights", 3)):
+            probe = (HERE / (stage + ".cubin")).read_bytes()
+            # Only the removed arithmetic and its scoreboard waits differ.
+            expected = bytearray(image)
+            nop = expected[body+0x2f0:body+0x300]
+            expected[body+0x1e0:body+0x210] = nop * 3
+            if stage == "state":
+                expected[body+0x160:body+0x1d0] = nop * 7
+            pc = body + (0x160 if stage == "state" else 0x1e0)
+            struct.pack_into("<QQ", expected, pc, 0x7918, 0xfe80000000000 | mask << 52)
+            self.assertEqual(probe, expected)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ launch llm.asm SASS. It is separate from the project's zero-CUDA Linux engine.
 Use a current NVIDIA Windows driver on an SM 12.0 GPU. Double-click Sm120Check.exe. The check starts automatically.
 Select **Copy result** to copy the result to your clipboard.
 
-Version 3 runs the GPU code in a separate process. The window reports the
+Version 4 runs the GPU code in a separate process. The window reports the
 last step and exit code if the worker dies, and stops waiting after 60 seconds.
 It replaces the local report at `%LOCALAPPDATA%\Sm120Check\Result.txt` on
 each run. If the window disappears, double-click **Open saved result.cmd**
@@ -23,9 +23,11 @@ only been cross-compiled and statically checked. Windows driver acceptance
 and hardware correctness are unverified.
 
 The first test runs an unmodified ptxas control that writes 1.0 to all 512
-outputs. The second runs the llm.asm embedding operation with fresh buffers.
-The report identifies the module being loaded, so a crash in either driver
-call can be distinguished from a calculation failure.
+outputs. Three llm.asm checks follow, each with fresh buffers. First the GPU
+copies the token ID to each output. Next it reads packed weights and scales
+and returns the sign-extended weights. The last check runs the full embedding
+operation. The report stops at the first failure. An error on module unload
+cannot replace a prior synchronization error.
 
 The app displays the first SM 12.0 GPU's name and driver-reported VRAM. It
 uploads two synthetic rows in the dense engine's packed layout, selects row 1,
@@ -52,9 +54,18 @@ while loading the modified module on a 5090 Laptop. The cause is unconfirmed.
 Version 3 preserves the control's full ELF structure and alternate IR. It
 changes only the native executable section, register count and exit offsets.
 If the driver executes alternate IR, the control values fail the embedding
-comparison. The module buffer remains in native memory through unload. The only operand changes are eight constant-buffer loads
-relocated from the Linux argument base 0x160 to the driver ABI at 0x380.
-The test compares the loadable text segment with the original machine code.
+comparison. The module buffer remains in native memory through unload.
+
+On a 5090 Laptop with driver API 13050, v3 passed the control and loaded
+the embedding module, then reported CUDA error 715 during cleanup after
+reaching synchronization. The original error was masked. Version 4 tests
+a possible cause. It loads the CUDA global memory descriptor from constant
+offset 0x358 into UR4, waits for scoreboard 1, and points the three loads
+and one store at UR4. The Linux NVRM kernel uses URZ. The eight argument
+loads still move from 0x160 to 0x380. Tests compare the executable section
+with the original dense pack, check probe boundaries and verify that the
+control's other ELF sections are preserved. Windows hardware results for
+this change are pending.
 
 ## What remains for local Windows inference
 
