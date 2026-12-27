@@ -1,5 +1,5 @@
 # Target profile: NVIDIA Blackwell GB20x (SM120)
-# Target SKUs: RTX 5090 (2B85)
+# Target SKUs: RTX 5090 (2B85), RTX 5090 Laptop (2C58, 24 GB, Linux qwen35 only)
 # Status: LINUX-STATIC (bin/asm-llm-gpu, bin/qwen35, bin/asm-llm-gpu-os) and bare-metal UEFI Zero-OS serving (BM-B M1/M2/M3/M5) verified on RTX 5090 (GB202).
 #   Bare-metal GSP boot (FSP COT -> GSP-FMC -> GSP-RM): drivers/nvidia_gb20x (make bmb BMB_STEP=<2..9>, make m3hw, make m5hw).
 # Notes:

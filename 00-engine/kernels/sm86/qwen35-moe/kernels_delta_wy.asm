@@ -722,11 +722,7 @@ KERNEL k_delta_chunk_prep
     S_F32_TO_F16_PACK   (R20 + _e), (R64 + 8*_k + 2*_e + 1), (R64 + 8*_k + 2*_e), CTRL_ALU(1)
 %assign _e _e + 1
 %endrep
-%ifndef SASS_SM120
     S_NOP               CTRL_ALU(4)                     ; finish FP16 packing before the vector store
-%elifdef WY_MASK_TAIL
-    S_NOP               CTRL_ALU(2)                     ; finish FP16 packing before the vector store
-%endif
     S_STG_E_128         R14, (2048*_k), R16, CTRL_RD(2, 1)
     S_STG_E_128         R14, (DWY_OFF_Q + 2048*_k), R20, CTRL_RD(2, 1)
     S_NOP               CTRL_WAIT(4, 1)                     ; R16..R23 read before the next pack
@@ -738,11 +734,7 @@ KERNEL k_delta_chunk_prep
     S_F32_TO_F16_PACK   (R16 + _e), (R24 + 2*_e + 1), (R24 + 2*_e), CTRL_ALU(1)
 %assign _e _e + 1
 %endrep
-%ifndef SASS_SM120
     S_NOP               CTRL_ALU(4)                     ; finish FP16 packing before the vector store
-%elifdef WY_MASK_TAIL
-    S_NOP               CTRL_ALU(4)                     ; finish FP16 packing before the vector store
-%endif
     S_STG_E_128         R10, 0, R16, CTRL_RD(2, 2)
     FINISH
 

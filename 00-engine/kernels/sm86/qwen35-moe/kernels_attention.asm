@@ -993,7 +993,7 @@ KERNEL %1
     ; Online softmax across all 32 keys (8 scores per lane x 4 lanes)
     S_FMAX_R R56, 176, 177, CTRL_ALU(1)
     S_FMAX_R R57, 178, 179, CTRL_ALU(1)
-    S_FMAX_R R58, R48,  R49,  CTRL_ALU(1)
+    S_FMAX_R R58, R48,  R49,  CTRL_ALU(PAD120(1, 1))
     S_FMAX_R R59, R52,  R53,  CTRL_ALU(6)
     S_FMAX_R R56, R56,  R57,  CTRL_ALU(1)
     S_FMAX_R R58, R58,  R59,  CTRL_ALU(6)

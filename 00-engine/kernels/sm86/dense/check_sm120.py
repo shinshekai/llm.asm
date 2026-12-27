@@ -33,12 +33,12 @@ SETS_PREDICATE = re.compile(r"(ISETP|FSETP|PSETP|PLOP3|VOTE)\b")
 
 
 class Pack:
-    def __init__(self, obj, arch):
+    def __init__(self, obj, arch, nvdisasm="nvdisasm"):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "rodata.bin"
             output("objcopy", "-O", "binary", "-j", ".rodata", obj, path)
             self.raw = path.read_bytes()
-            text = output("nvdisasm", "-b", arch, path)
+            text = output(nvdisasm, "-b", arch, path)
         self.ins = {pc: re.sub(r"\s+", " ", op) for pc, op in parse_disassembly(text).items()}
         entries = kernel_entries(obj)
         if set(self.ins) != set(range(0, len(self.raw), ISSUE)) or not entries or entries[0][0]:
@@ -172,7 +172,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("sm120", type=Path, help="kernel object built with -DSASS_SM120")
-    pack = Pack(parser.parse_args().sm120, "SM120")
+    parser.add_argument("--nvdisasm", default="nvdisasm")
+    args = parser.parse_args()
+    pack = Pack(args.sm120, "SM120", args.nvdisasm)
     problems = check_latency(pack)
     for line in problems:
         print(line)

@@ -129,8 +129,14 @@ verify-static: linux
 	done
 
 verify-sass: $(SASS_DEPS)
+ifeq ($(SASS_ARCH),SM120)
+	@set -e; for obj in $(SASS_OBJECTS); do \
+		python3 $(KERNELS)/dense/check_sm120.py --nvdisasm "$(or $(NVDISASM),nvdisasm)" "$$obj"; \
+	done
+else
 	python3 tools/sass-toolchain/sass.py verify --arch $(SASS_ARCH) $(if $(NVDISASM),--nvdisasm "$(NVDISASM)",) \
 		$(SASS_OBJECTS)
+endif
 
 # For SSE2=1 builds: fail on any instruction newer than SSE2 in the Linux binaries.
 verify-sse2: linux
@@ -164,7 +170,7 @@ help:
 	@echo "  make iso MODEL=<file.gguf> [TARGET=..] - Build Zero-Linux bootable UEFI ISO with llm.asm TUI + nvtop HUD"
 	@echo "  make extra                             - Also build q4k, scheduler, quant-lab, boot-studio"
 	@echo "  make verify-static                     - Verify zero libc / zero dynamic loader / RW GNU_STACK"
-	@echo "  make verify-sass [TARGET=nvidia-ad10x] - Verify SASS encodings against nvdisasm (--arch $(SASS_ARCH))"
+	@echo "  make verify-sass [TARGET=nvidia-ad10x] - Check SASS (SM120 requires nvdisasm for latency checks) (--arch $(SASS_ARCH))"
 	@echo "  make verify-sse2                       - Check the Linux binaries use nothing beyond SSE2 (SSE2=1 builds)"
 	@echo "  make kernel-pack                       - Build a separately built kernel pack (TARGET=nvidia-gk210)"
 	@echo "  make test-cpu                          - Run CPU test suites (http-server, cli, scheduler)"

@@ -3754,7 +3754,7 @@ KERNEL k_moe_router_topk_256
     S_FSUB_R            R19, R13, R15, CTRL_ALU(6)
     S_FMUL_I            R19, R19, F32_LOG2E, CTRL_ALU(6)
     S_MUFU              MUFU_EX2, R19, R19, CTRL_WR(2, 4)
-    S_MOV_I             R18, F32_ZERO, CTRL_ALU(4)
+    S_MOV_I             R18, F32_ZERO, CTRL_ALU(PAD120(4, 1))
     S_FSEL_R            R19, R19, R18, P0, CTRL_WAIT(4, 6)
 
 %ifdef GSQ_MMQ
@@ -3815,7 +3815,7 @@ KERNEL k_moe_router_topk_256
     S_LDS               R15, RZ, 332, CTRL_WR(0, 4)
     S_ISETP_U32_R       CMP_LT, P0, R0, R10, CTRL_WAIT_YLD(1, 13)
     S_FMUL_R            R19, R19, R15, CTRL_ALU(6)
-    S_MOV_I             R13, F32_NEG_INF, CTRL_ALU(1)
+    S_MOV_I             R13, F32_NEG_INF, CTRL_ALU(PAD120(1, 4))
     S_FSEL_R            R13, R19, R13, P0, CTRL_ALU(6)
 
 .rt_rank_lp:
