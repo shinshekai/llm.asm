@@ -15,24 +15,48 @@ internal static class Program
             Font = new Font("Segoe UI", 11)
         };
         var title = new Label { Dock = DockStyle.Top, Height = 54,
-            Font = new Font("Segoe UI Semibold", 20), Text = "SM120   /   Embedding check" };
+            Font = new Font("Segoe UI Semibold", 20), Text = "Checking your graphics card" };
         var description = new Label { Dock = DockStyle.Top, Height = 70,
-            Text = "Run llm.asm’s Q8_0 embedding kernel on your local GPU.\nThis checks one inference operation on synthetic data." };
+            Text = "This checks one part of llm.asm on your graphics card.\nIt runs on this computer. Nothing is sent online." };
         var log = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
             BorderStyle = BorderStyle.None, BackColor = window.BackColor, ForeColor = Color.LightCyan,
             Font = new Font("Consolas", 10), ScrollBars = ScrollBars.Vertical };
-        var run = new Button { Dock = DockStyle.Bottom, Height = 48, Text = "Run GPU check",
-            FlatStyle = FlatStyle.Flat, BackColor = Color.MediumAquamarine, ForeColor = Color.Black };
-        window.Controls.AddRange([log, run, description, title]);
-        run.Click += async (_, _) => {
-            run.Enabled = false;
-            log.Text = "Checking NVIDIA driver…\r\n";
+        var copy = new Button { Dock = DockStyle.Bottom, Height = 48, Text = "Please wait…",
+            Enabled = false, FlatStyle = FlatStyle.Flat, BackColor = Color.MediumAquamarine,
+            ForeColor = Color.Black };
+        window.Controls.AddRange([log, copy, description, title]);
+        copy.Click += (_, _) => {
+            try
+            {
+                Clipboard.SetText(title.Text + Environment.NewLine + log.Text);
+                copy.Text = "Copied! Paste the result into your chat";
+            }
+            catch (ExternalException) { copy.Text = "Clipboard busy. Click to try again"; }
+        };
+        window.Shown += async (_, _) => {
+            log.Text = "Looking for your NVIDIA graphics card…\r\n";
             IProgress<string> progress = new Progress<string>(s => {
                 if (!log.IsDisposed) log.AppendText(s + "\r\n");
             });
-            try { await Task.Run(() => Driver.Check(progress)); }
-            catch (Exception ex) { progress.Report("FAILED  " + ex.Message); }
-            finally { if (!run.IsDisposed) run.Enabled = true; }
+            try
+            {
+                await Task.Run(() => Driver.Check(progress));
+                if (window.IsDisposed) return;
+                title.Text = "Your graphics card passed";
+                description.Text = "All 512 answers matched. This confirms one calculation works.\nRunning a full language model still needs more development.";
+            }
+            catch (Exception ex)
+            {
+                if (window.IsDisposed) return;
+                title.Text = "The check didn’t pass";
+                description.Text = "This doesn’t mean your laptop is broken.\nCopy the result below so we can see what happened.";
+                log.AppendText(ex is DllNotFoundException
+                    ? "Windows could not load the NVIDIA graphics driver."
+                    : ex.Message);
+            }
+            if (window.IsDisposed) return;
+            copy.Text = "Copy result";
+            copy.Enabled = true;
         };
         Application.Run(window);
     }

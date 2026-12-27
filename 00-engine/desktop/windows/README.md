@@ -7,8 +7,8 @@ launch llm.asm SASS. It is separate from the project's zero-CUDA Linux engine.
 
 ## Run
 
-Use a current NVIDIA Windows driver on an SM 12.0 GPU. Launch Sm120Check.exe
-and select **Run GPU check**. No administrator access, network, model, Python,
+Use a current NVIDIA Windows driver on an SM 12.0 GPU. Double-click Sm120Check.exe. The check starts automatically.
+Select **Copy result** to copy the result to your clipboard. No administrator access, network, model, Python,
 CUDA toolkit or Linux host is required. The executable is unsigned and has
 only been cross-compiled and statically checked. Windows driver acceptance
 and hardware correctness are unverified.
